@@ -45,6 +45,13 @@ def upsert_domains(rows: List[Tuple[str, str, str, str]], zone_id: Optional[str]
     seen_total = 0
 
     try:
+        db.execute(text("""
+            INSERT INTO domains_counters (id, total_domains, updated_at)
+            VALUES (1, 0, now())
+            ON CONFLICT (id) DO NOTHING
+        """))
+        db.commit()
+
         CHUNK = 10000
         for i in range(0, len(rows), CHUNK):
             chunk = rows[i:i+CHUNK]
@@ -89,6 +96,13 @@ def upsert_domains(rows: List[Tuple[str, str, str, str]], zone_id: Optional[str]
             """), {"zid": zone_id}).scalar() or 0
 
             inserted_total += int(new_count)
+            if new_count:
+                db.execute(text("""
+                    UPDATE domains_counters
+                       SET total_domains = total_domains + :n,
+                           updated_at    = now()
+                     WHERE id = 1
+                """), {"n": int(new_count)})
             db.commit()
 
     except Exception:
