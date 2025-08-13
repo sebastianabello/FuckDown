@@ -42,24 +42,47 @@ def ingestion_czds_tld(url: str, token: str) -> dict:
             db.close()
             return {"tld": tld, "ok": True, "skipped": True, "reason": "same hash today"}
 
-        z = Zone(tld=tld, collected_at=run_ts, file_name=os.path.basename(gz_path),
-                 bytes=os.path.getsize(gz_path), sha256=file_sha)
+        z = Zone(
+            tld=tld,
+            collected_at=run_ts,
+            file_name=os.path.basename(gz_path),
+            bytes=os.path.getsize(gz_path),
+            sha256=file_sha
+        )
         db.add(z); db.commit(); db.refresh(z)
         z_id = str(z.id); db.close()
 
-        processed = 0
+        processed_inserted = 0
+        processed_seen = 0
         for chunk in parse_zone_gz(gz_path, chunk_size=20000):
-            processed += upsert_domains(chunk)
+            res = upsert_domains(chunk, zone_id=z_id)
+            if isinstance(res, dict):
+                processed_inserted += int(res.get("inserted", 0))
+                processed_seen += int(res.get("seen", len(chunk)))
+            else:
+                processed_inserted += int(res)
+                processed_seen += len(chunk)
 
         db = SessionLocal()
         res = db.execute(text("""
-            UPDATE domains
-               SET active = FALSE
-             WHERE tld = :tld AND (zone_id IS DISTINCT FROM :zone_id) AND active = TRUE
-        """), {"tld": tld, "zone_id": z_id})
-        db.commit(); deactivated = res.rowcount or 0; db.close()
+                              UPDATE domains
+                              SET active = FALSE
+                              WHERE tld = :tld
+                                AND zone_id IS DISTINCT
+                              FROM :zid AND active = TRUE
+                              """), {"tld": tld, "zid": z_id})
+        db.commit()
+        deactivated = res.rowcount or 0
+        db.close()
 
-        return {"tld": tld, "ok": True, "processed_rows": processed, "zone_id": z_id, "deactivated": deactivated}
+        return {
+            "tld": tld,
+            "ok": True,
+            "processed_rows": processed_seen,
+            "inserted": processed_inserted,
+            "zone_id": z_id,
+            "deactivated": deactivated
+        }
     except Exception as e:
         return {"tld": tld, "ok": False, "error": str(e)}
 

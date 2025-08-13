@@ -1,7 +1,6 @@
 import gzip, re
-from typing import Iterable, List, Tuple
+from typing import Iterable, List, Tuple, Optional
 from sqlalchemy import text
-from psycopg2.extras import execute_values
 from .db import SessionLocal
 
 OWNER_RE = re.compile(r"^\s*([^\s\t]+)")
@@ -31,10 +30,12 @@ def parse_zone_gz(gz_path: str, chunk_size: int = 20000) -> Iterable[List[Tuple[
                 yield batch; batch = []
     if batch: yield batch
 
-def upsert_domains(rows: List[Tuple[str, str, str, str]]):
+def upsert_domains(rows: List[Tuple[str, str, str, str]], zone_id: Optional[str] = None):
     """
-    rows: List[(tld, fqdn, sld, label_no_tld)]
-    Devuelve dict con 'inserted' (nuevos) y 'seen' (procesados en total)
+    rows: [(tld, fqdn, sld, label_no_tld), ...]
+    Devuelve {'inserted': X, 'seen': Y}
+    - Para existentes: last_seen=now(), zone_id=:zid, active=TRUE
+    - Para nuevos:     first_seen/last_seen=now(), zone_id=:zid, active=TRUE
     """
     if not rows:
         return {"inserted": 0, "seen": 0}
@@ -44,13 +45,12 @@ def upsert_domains(rows: List[Tuple[str, str, str, str]]):
     seen_total = 0
 
     try:
-        # Procesa en chunks para no cargar demasiado la transacción
         CHUNK = 10000
         for i in range(0, len(rows), CHUNK):
             chunk = rows[i:i+CHUNK]
             seen_total += len(chunk)
 
-            # 1) Tabla temporal para el batch
+            # 1) Tabla temporal
             db.execute(text("""
                 CREATE TEMP TABLE tmp_batch (
                     tld TEXT,
@@ -60,42 +60,35 @@ def upsert_domains(rows: List[Tuple[str, str, str, str]]):
                 ) ON COMMIT DROP
             """))
 
-            # 2) Carga del batch en tmp_batch (executemany)
+            # 2) Carga batch
             db.execute(
                 text("INSERT INTO tmp_batch (tld, fqdn, sld, label_no_tld) VALUES (:tld, :fqdn, :sld, :label)"),
                 [{"tld": t, "fqdn": f, "sld": s, "label": l} for (t, f, s, l) in chunk]
             )
 
-            # 3) Actualiza last_seen de dominios ya existentes
+            # 3) Actualiza EXISTENTES con zone_id y active
             db.execute(text("""
                 UPDATE domains d
-                SET last_seen = now()
-                FROM tmp_batch t
-                WHERE d.tld = t.tld AND d.fqdn = t.fqdn
-            """))
+                   SET last_seen = now(),
+                       zone_id   = COALESCE(:zid, zone_id),
+                       active    = TRUE
+                  FROM tmp_batch t
+                 WHERE d.tld = t.tld AND d.fqdn = t.fqdn
+            """), {"zid": zone_id})
 
-            # 4) Inserta SOLO nuevos y cuenta cuántos fueron (exacto)
+            # 4) Inserta NUEVOS con zone_id y active
             new_count = db.execute(text("""
                 WITH ins AS (
-                    INSERT INTO domains (tld, fqdn, sld, label_no_tld, first_seen, last_seen)
-                    SELECT t.tld, t.fqdn, t.sld, t.label_no_tld, now(), now()
-                    FROM tmp_batch t
+                    INSERT INTO domains (tld, fqdn, sld, label_no_tld, first_seen, last_seen, zone_id, active)
+                    SELECT t.tld, t.fqdn, t.sld, t.label_no_tld, now(), now(), :zid, TRUE
+                      FROM tmp_batch t
                     ON CONFLICT (tld, fqdn) DO NOTHING
                     RETURNING 1
                 )
                 SELECT COUNT(*) FROM ins
-            """)).scalar() or 0
+            """), {"zid": zone_id}).scalar() or 0
 
             inserted_total += int(new_count)
-
-            # 5) Actualiza contador exacto
-            if new_count:
-                db.execute(text("""
-                    UPDATE domains_counters
-                    SET total_domains = total_domains + :n, updated_at = now()
-                    WHERE id = 1
-                """), {"n": int(new_count)})
-
             db.commit()
 
     except Exception:
@@ -105,3 +98,4 @@ def upsert_domains(rows: List[Tuple[str, str, str, str]]):
         db.close()
 
     return {"inserted": inserted_total, "seen": seen_total}
+
