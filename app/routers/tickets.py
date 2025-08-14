@@ -1,19 +1,20 @@
 from fastapi import APIRouter, Query, Depends
 from pydantic import BaseModel
 from typing import List, Optional, Dict, Any
-from sqlalchemy import text
-from datetime import datetime
+from sqlalchemy import text, bindparam
+from datetime import datetime, timezone
 import json
-
+from ..models import TicketStatus
 from ..db import get_db, SessionLocal
+from ..urlscan_tasks import submit_for_ticket
+
 
 router = APIRouter(prefix="/tickets", tags=["tickets"])
 
-# ---- Modelos / constantes ----
-ALLOWED = {"descartado", "cuarentena", "incidente", "tratamiento_interno", "takedown"}
+ALLOWED = {"descartado", "cuarentena", "incidente", "takedown", "tratamiento_interno"}
 
 class StatusIn(BaseModel):
-    status: str
+    status: TicketStatus
 
 # ---- Endpoints ----
 @router.patch("/{ticket_id}/status")
@@ -31,13 +32,19 @@ def update_status(ticket_id: str, payload: "StatusIn", db: SessionLocal = Depend
         return {"ok": False, "error": "ticket no existe"}
 
     db.execute(text("""
-        INSERT INTO ticket_events (id, ticket_id, actor, action, payload)
-        VALUES (gen_random_uuid(), :tid, 'ui', 'status_change', :pl::jsonb)
-    """), {
-        "tid": ticket_id,
-        "pl": json.dumps({"status": payload.status, "at": datetime.utcnow().isoformat()})
-    })
+                    INSERT INTO ticket_events (id, ticket_id, actor, action, details)
+                    VALUES (gen_random_uuid(), :tid, 'ui', 'status_change', CAST(:pl AS jsonb))
+                    """), {
+                   "tid": ticket_id,
+                   "pl": json.dumps({"status": payload.status, "at": datetime.now(timezone.utc).isoformat()})
+               })
+
     db.commit()
+
+    # Si pasa a incidente => dispara urlscan en background
+    if payload.status == "incidente":
+        submit_for_ticket.apply_async((ticket_id,), countdown=1)
+
     return {"ok": True, "id": ticket_id, "status": payload.status}
 
 @router.get("/search")
@@ -101,3 +108,16 @@ def search_tickets(
     total = db.execute(sql_count, params).scalar()
 
     return {"items": items, "total": total, "page": page, "page_size": page_size}
+
+@router.get("/{ticket_id}/urlscan")
+def last_urlscan(ticket_id: str, db: SessionLocal = Depends(get_db)):
+    row = db.execute(text("""
+        SELECT scan_uuid, status, report_url, screenshot_url, submitted_at, ready_at, result
+        FROM urlscan_scans
+        WHERE ticket_id = :tid
+        ORDER BY submitted_at DESC
+        LIMIT 1
+    """), {"tid": ticket_id}).mappings().first()
+    if not row:
+        return {"ok": True, "has_scan": False}
+    return {"ok": True, "has_scan": True, **dict(row)}

@@ -6,6 +6,7 @@ class Settings(BaseSettings):
     CZDS_USERNAME: str | None = None
     CZDS_PASSWORD: str | None = None
     URLSCAN_API_KEY: str | None = None
+    URLSCAN_BASE: str = "https://urlscan.io"
     USER_AGENT: str = "domain-monitoring-mvp/0.1 (+ingestion)"
     DOWNLOAD_DIR: str = "/app/downloads"
 

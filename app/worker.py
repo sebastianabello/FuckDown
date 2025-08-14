@@ -6,6 +6,7 @@ from .celery_app import celery_app
 from .settings import settings
 from .czds_client import CZDSClient
 from .ingestion_lib import parse_zone_gz, upsert_domains
+from .urlscan_tasks import submit_for_ticket
 from .db import SessionLocal
 from .models import Zone
 

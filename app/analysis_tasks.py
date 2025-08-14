@@ -10,6 +10,7 @@ from .utils.analysis_utils import (
     features, score_from_features, split_label_stems,
     tokens, norm_label, brand_roots_from_keywords, roots_match_count
 )
+from .urlscan_tasks import submit_for_ticket
 
 ROOTS_BONUS_BOTH = 0.15
 ROOTS_BONUS_ONE  = 0.05
@@ -93,6 +94,9 @@ def process_chunk(brand_id: str, label: str, domain_ids: List[str]) -> Dict[str,
                     db.add(t); db.flush()
                     db.add(TicketEvent(ticket_id=t.id, actor="analysis", action="create",
                                        details={"score": s, "label": label, "roots": roots, "match_cnt": matches}))
+                    # 👇 si el ticket nació como incidente → dispara urlscan
+                    if status == (TicketStatus.incidente if isinstance(status, TicketStatus) else "incidente"):
+                        submit_for_ticket.apply_async((str(t.id),), countdown=5)
                     created += 1
                 except IntegrityError:
                     db.rollback()
@@ -122,6 +126,7 @@ def analysis_brand(brand_id: str, since_hours: int | None = None, active_only: b
         if not brand or not brand.active:
             return {"ok": False, "error": "brand not found or inactive"}
 
+        # Limpia resultados previos de esta marca (si así lo quieres)
         db.execute(text("DELETE FROM analyses WHERE brand_id = :b"), {"b": brand_id})
         db.commit()
 
@@ -130,31 +135,49 @@ def analysis_brand(brand_id: str, since_hours: int | None = None, active_only: b
             return {"ok": False, "error": "brand has no official_domains labels"}
 
         since_h = since_hours or settings.ANALYSIS_SINCE_HOURS
+        sim_limit = getattr(settings, "ANALYSIS_SIM_LIMIT", 200000)  # ajustable
 
         candidates: Dict[str, List[str]] = {}
         for lab in labels:
             stem_a, stem_b = split_label_stems(lab)
             regex_pair = rf"({stem_a}[a-z0-9]{{0,3}}.*{stem_b}[a-z0-9]{{0,3}}|{stem_b}[a-z0-9]{{0,3}}.*{stem_a}[a-z0-9]{{0,3}})"
 
-            q = text(f"""
-                SELECT id FROM domains
-                WHERE last_seen >= now() - (:since_h || ' hours')::interval
-                  {"AND active = TRUE" if active_only else ""}
-                  AND (
-                        similarity(label_no_tld, :lab) >= :min_trgm
-                        OR label_no_tld ILIKE :like_full
-                        OR label_no_tld ~* :regex_pair
-                  )
-                ORDER BY last_seen DESC
-                LIMIT 200000
+            # 👇 NUEVO: siempre incluimos TODOS los NUEVOS (first_seen en ventana)
+            # + además un pool de "similares" por trigram/like/regex
+            sql = text(f"""
+                WITH new_ids AS (
+                    SELECT id
+                    FROM domains
+                    WHERE first_seen >= now() - (:since_h || ' hours')::interval
+                      {"AND active = TRUE" if active_only else ""}
+                ),
+                sim_ids AS (
+                    SELECT id
+                    FROM domains
+                    WHERE last_seen >= now() - (:since_h || ' hours')::interval
+                      {"AND active = TRUE" if active_only else ""}
+                      AND (
+                            similarity(label_no_tld, :lab) >= :min_trgm
+                            OR label_no_tld ILIKE :like_full
+                            OR label_no_tld ~* :regex_pair
+                      )
+                    ORDER BY last_seen DESC
+                    LIMIT :sim_limit
+                )
+                SELECT DISTINCT id FROM new_ids
+                UNION
+                SELECT DISTINCT id FROM sim_ids
             """)
-            rows = db.execute(q, {
+
+            rows = db.execute(sql, {
                 "since_h": since_h,
                 "lab": lab,
                 "min_trgm": settings.ANALYSIS_MIN_TRGM,
                 "like_full": f"%{lab}%",
                 "regex_pair": regex_pair,
+                "sim_limit": sim_limit,
             }).fetchall()
+
             candidates[lab] = [str(r[0]) for r in rows]
 
         batch = settings.ANALYSIS_BATCH_SIZE

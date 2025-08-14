@@ -1,6 +1,6 @@
 from fastapi import FastAPI
 from .db import Base, engine
-from .routers import ingestion, brands, analysis, dashboard, tickets, domains
+from .routers import ingestion, brands, analysis, dashboard, tickets, domains, urlscan
 from fastapi.middleware.cors import CORSMiddleware
 
 Base.metadata.create_all(bind=engine)
@@ -12,6 +12,7 @@ app.include_router(analysis.router)
 app.include_router(dashboard.router)
 app.include_router(tickets.router)
 app.include_router(domains.router)
+app.include_router(urlscan.router)
 
 app.add_middleware(
     CORSMiddleware,

@@ -3,8 +3,8 @@ from typing import Dict, Tuple, List
 from rapidfuzz.distance import DamerauLevenshtein, JaroWinkler
 from rapidfuzz import fuzz
 
-STOPWORDS = {"tu","mi","el","la","los","las","compra","comprar","soat","co","col","www","app","site","online"}
-SUSPICIOUS_PREFIXES = {"login","secure","support","verify","update","account","wallet","recover","reset"}
+STOPWORDS = {"tu","mi","el","la","los","las","co","col","www","app","site","online"}
+SUSPICIOUS_PREFIXES = {"login","secure","support","verify","update","account","wallet","recover","reset","shop","hotels", "store"}
 
 def norm_label(s: str) -> str:
     try:
